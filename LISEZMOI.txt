@@ -1,0 +1,28 @@
+PULSAR DJ — APPLICATION POUR IPHONE
+====================================
+
+Ce dossier est une application web complète : écran d'accueil, plein écran,
+fonctionnement hors ligne, stems IA calculés sur l'iPhone (plusieurs cœurs).
+
+INSTALLATION (une seule fois, environ 5 minutes, depuis un ordinateur)
+1. Décompresse ce zip : tu obtiens le dossier « Pulsar-DJ ».
+2. Mets ce dossier en ligne sur un hébergeur gratuit de sites statiques
+   (par exemple Netlify ou Cloudflare Pages : crée un compte, puis
+   « déposer un dossier / upload » et choisis le dossier Pulsar-DJ).
+   Tu obtiens une adresse en https://...
+3. Sur l'iPhone, ouvre cette adresse dans Safari.
+4. Touche le bouton Partager (carré avec une flèche vers le haut),
+   puis « Sur l'écran d'accueil », puis « Ajouter ».
+5. L'icône Pulsar DJ apparaît : l'app s'ouvre en plein écran.
+
+À SAVOIR
+- Garde le dossier entier : les sous-dossiers « ort » et « models »
+  contiennent le moteur et les modèles d'intelligence artificielle.
+- Le fichier « _headers » active le calcul IA sur plusieurs cœurs
+  (Netlify et Cloudflare Pages le lisent automatiquement ; sur un autre
+  hébergeur, l'app l'active elle-même au deuxième chargement).
+- Tes morceaux restent sur l'iPhone, dans l'app. La bibliothèque de l'app
+  installée est séparée de celle de Safari et de celle de Claude.
+- Si tu n'entends rien : coupe le mode silencieux et monte le volume.
+- Garde l'écran allumé pendant le mix : iOS met le son en pause quand
+  l'app passe en arrière-plan.
