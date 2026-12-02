@@ -1367,6 +1367,54 @@ function aiDist(mix, S) {
     return [a, b];
   });
 }
+// ===== SCNet (4 stems en un seul réseau) : STFT rectangulaire normalisée identique à celle de l'entraînement =====
+// entrée : segment stéréo (chunk échantillons, complété de zéros jusqu'à Lp), sortie : 8 signaux (4 sources × 2 canaux)
+function scnetStft(L, R, Lp, T) {
+  const N = 4096, H = 1024, half = 2048, F = 2049, P = aiPlan(N), re = P.re, im = P.im, sc = 1 / 64, n = L.length;
+  const x = new Float32Array(4 * F * T), FT = F * T;
+  for (let t = 0; t < T; t++) {
+    const s0 = t * H - half;
+    for (let i = 0; i < N; i++) {
+      let j = s0 + i;
+      if (j < 0) j = -j; else if (j >= Lp) j = 2 * (Lp - 1) - j;   // réflexion (center=True)
+      if (j < n) { re[i] = L[j]; im[i] = R[j]; } else { re[i] = 0; im[i] = 0; }
+    }
+    P.fft(re, im, false);
+    for (let k = 0; k <= half; k++) {
+      const q = (N - k) % N, zr = re[k], zi = im[k], nr = re[q], ni = im[q], o = k * T + t;
+      x[o] = (zr + nr) * 0.5 * sc; x[FT + o] = (zi - ni) * 0.5 * sc;             // gauche (re, im)
+      x[2 * FT + o] = (zi + ni) * 0.5 * sc; x[3 * FT + o] = -(zr - nr) * 0.5 * sc; // droite (re, im)
+    }
+  }
+  return x;
+}
+function scnetIstft(y, Lp, T, n, gain) {
+  const N = 4096, H = 1024, half = 2048, F = 2049, P = aiPlan(N), re = P.re, im = P.im, FT = F * T, sc = gain / 64;
+  const out = []; for (let s = 0; s < 8; s++) out.push(new Float32Array(n));
+  const env = new Float32Array(n);
+  for (let t = 0; t < T; t++) { const s0 = t * H - half; for (let i = 0; i < N; i++) { const j = s0 + i; if (j >= 0 && j < n) env[j] += 1; } }
+  for (let p = 0; p < 4; p++) {
+    const a = 2 * p, b = a + 1, oa = out[a], ob = out[b], ar0 = 2 * a * FT, ai0 = (2 * a + 1) * FT, br0 = 2 * b * FT, bi0 = (2 * b + 1) * FT;
+    for (let t = 0; t < T; t++) {
+      for (let k = 0; k <= half; k++) {
+        const o = k * T + t, edge = k === 0 || k === half;
+        const ar = y[ar0 + o], ai = edge ? 0 : y[ai0 + o], br = y[br0 + o], bi = edge ? 0 : y[bi0 + o];
+        re[k] = ar - bi; im[k] = ai + br;
+        if (!edge) { const q = N - k; re[q] = ar + bi; im[q] = br - ai; }
+      }
+      P.fft(re, im, true);
+      const s0 = t * H - half;
+      for (let i = 0; i < N; i++) { const j = s0 + i; if (j < 0 || j >= n) continue; oa[j] += re[i] * sc; ob[j] += im[i] * sc; }
+    }
+  }
+  for (let s = 0; s < 8; s++) { const o = out[s]; for (let j = 0; j < n; j++) o[j] /= env[j]; }
+  return out;
+}
+async function scnetRun(ortNs, session, L, R, Lp, T, gain) {
+  const x = scnetStft(L, R, Lp, T);
+  const res = await session.run({ [session.inputNames[0]]: new ortNs.Tensor('float32', x, [1, 4, 2049, T]) });
+  return scnetIstft(res[session.outputNames[0]].data, Lp, T, L.length, gain || 1);
+}
 
 </script>
 <script>
@@ -3852,15 +3900,17 @@ async function makeDemoTracks() {
 const AI_MODELS = {
   vocals: { nfft: 6144, F: 2048, label: 'voix' },
   vocals_hq: { nfft: 7680, F: 3072, T: 128, label: 'voix HQ' },
-  drums: { nfft: 4096, F: 2048, label: 'batterie' },
-  bass: { nfft: 16384, F: 2048, label: 'basse' },
-  other: { nfft: 8192, F: 2048, label: 'instruments' },
+  // SCNet (Tong et al., ICASSP 2024, licence MIT) : voix, batterie, basse et instruments en un seul réseau,
+  // segments de 4 s (STFT 4096 / 1024, 174 trames), entrée normalisée (moyenne / écart-type du morceau)
+  scnet: { kind: 'scnet', chunk: 176400, Lp: 177152, T: 174, norm: true, label: '4 stems SCNet' },
   jsep: { label: 'moteur GPU' }
 };
 // voix + batterie + basse + instruments, chacun par son propre réseau, puis redistribution du résidu
-const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['vocals', 'drums', 'bass', 'other'], 'ai-hq': ['vocals_hq', 'drums', 'bass', 'other'] };
-const AI_CACHE_V = 3;
-function aiMode(q) { return q === 'auto' ? (PULSAR_MOBILE ? (AIStems.gpu ? 'ai-studio' : 'ai-voice') : AIStems.gpu ? 'ai-hq' : 'ai-studio') : q; }
+// Studio : SCNet seul. HQ : SCNet + réseau voix MDX (Voc_FT), les deux voix sont moyennées.
+const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['scnet'], 'ai-hq': ['vocals_hq', 'scnet'] };
+const AI_OBSOLETE = ['drums', 'bass', 'other'];   // anciens modèles MDX à 4 réseaux, effacés de l'appareil
+const AI_CACHE_V = 5;
+function aiMode(q) { return q === 'auto' ? (PULSAR_MOBILE ? 'ai-studio' : 'ai-hq') : q; }
 // décodage base64 rapide (octets ASCII → binaire)
 const AI_B64 = (() => { const t = new Uint8Array(256); const a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) t[a.charCodeAt(i)] = i; return t; })();
 function aiB64(b) {
@@ -3900,6 +3950,10 @@ onmessage = async (e) => {
       if (bad) throw new Error('NaN');
       if (eo > 6 * ei + 1e-3) throw new Error('sortie incohérente');
       postMessage({ type: 'seg', L: out[0], R: out[1] }, [out[0].buffer, out[1].buffer]);
+    } else if (m.type === 'scnet') {
+      const out = await scnetRun(ortNs, sess, m.L, m.R, m.Lp, m.T, m.gain);
+      for (let i = 0; i < out[0].length; i += 997) if (!isFinite(out[0][i]) || !isFinite(out[6][i])) throw new Error('NaN');
+      postMessage({ type: 'scnet', S: out }, out.map(o => o.buffer));
     } else if (m.type === 'dist') {
       const o = aiDist(m.mix, m.S), a = m.keep[0], b = m.keep[1], res = [], tr = [];
       for (const [L, R] of o) { const l = L.slice(a, b), r = R.slice(a, b); res.push([l, r]); tr.push(l.buffer, r.buffer); }
@@ -3925,7 +3979,10 @@ const AIStems = {
       if (!r.ok) throw new Error(r.status);
       this.manifest = await r.json(); this.avail = typeof Worker !== 'undefined' && typeof WebAssembly !== 'undefined';
     } catch (e) { this.avail = false; }
-    if (this.manifest) for (const nm in AI_MODELS) for (let v = 1; v < (this.manifest.version || 1); v++) Store.del('meta', 'model:' + nm + ':' + v); // anciens modèles
+    if (this.manifest) {
+      for (const nm in AI_MODELS) for (let v = 1; v < (this.manifest.version || 1); v++) Store.del('meta', 'model:' + nm + ':' + v); // anciens modèles
+      for (const nm of AI_OBSOLETE) for (let v = 1; v <= (this.manifest.version || 1); v++) Store.del('meta', 'model:' + nm + ':' + v);
+    }
     await this.probeGPU();
     return this.avail;
   },
@@ -3940,9 +3997,9 @@ const AIStems = {
     } catch (e) { }
     return this.gpu;
   },
-  config() {
+  config(cpu) {
     const cores = navigator.hardwareConcurrency || 4, memGB = navigator.deviceMemory || (PULSAR_MOBILE ? 4 : 8), lvl = Settings.aiMem;
-    if (this.gpu) return { T: PULSAR_MOBILE ? 64 : 256, n: 1, ep: 'webgpu' };
+    if (this.gpu && !cpu) return { T: PULSAR_MOBILE ? 64 : 256, n: 1, ep: 'webgpu' };
     if (PULSAR_MOBILE) return lvl === 'max' ? { T: 128, n: 2 } : lvl === 'normal' ? { T: 128, n: 1 } : { T: 64, n: 1 };
     if (lvl === 'eco') return { T: 128, n: 1 };
     if (lvl === 'normal') return { T: 256, n: clamp(Math.floor(cores / 2), 1, 3) };
@@ -4035,7 +4092,7 @@ const AIStems = {
     }
     if (st) { if (!alive()) return; this.apply(deck, st, true, 0, key); return; }
     if (!(await this.check())) { deck.aiState = 'off'; deck.renderPads(); return; }
-    const names = AI_MODES[mode] || AI_MODES['ai-voice'], four = names.length === 4;
+    const names = AI_MODES[mode] || AI_MODES['ai-voice'], four = names.includes('scnet');
     deck.aiState = 'loading'; deck.aiProg = 0; deck.renderPads();
     // ---- modèles (téléchargés une seule fois, gardés sur l'appareil)
     for (const nm of names) { await this.getModel(nm, p => { setStatus(`Téléchargement du modèle IA (${AI_MODELS[nm].label}) ${Math.round(p * 100)} %`); }); }
@@ -4048,17 +4105,26 @@ const AIStems = {
     let mix = await new Promise((res, rej) => { try { const p = oac.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); } catch (e) { rej(e); } });
     ab = null;
     const n = mix.length, mL = mix.getChannelData(0), mR = mix.numberOfChannels > 1 ? mix.getChannelData(1) : mL;
-    const cfg = this.config();
+    let cfg = this.config(four);
+    // SCNet tourne sur le processeur (ses LSTM ne sont pas accélérés par WebGPU) ; ≈ 1 Go par worker
+    if (four) cfg = Object.assign({}, cfg, { n: PULSAR_MOBILE ? 1 : Math.max(1, Math.min(cfg.n || 1, Math.floor((navigator.deviceMemory || 4) * 0.5), Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2)))) });
     await this.ensureWorkers(cfg);
     deck.aiState = 'running'; deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
     const plans = names.map(nm => {
-      const M = AI_MODELS[nm], T = Math.min(cfg.T, M.T || cfg.T), nf = M.nfft, chunk = 1024 * (T - 1), trim = nf / 2, gen = chunk - 2 * trim;
+      const M = AI_MODELS[nm];
+      if (M.kind === 'scnet') {
+        // segments de 4 s, recouvrement 25 % avec fondu linéaire
+        const chunk = M.chunk, ov = Math.round(chunk * 0.25), stride = chunk - ov, starts = [];
+        for (let o = 0; o < n; o += stride) { starts.push(o); if (o + chunk >= n) break; }
+        return { nm, kind: 'scnet', chunk, Lp: M.Lp, T: M.T, trim: 0, gen: chunk, ov, stride, starts, lastStart: starts[starts.length - 1], norm: M.norm };
+      }
+      const T = Math.min(cfg.T, M.T || cfg.T), nf = M.nfft, chunk = 1024 * (T - 1), trim = nf / 2, gen = chunk - 2 * trim;
       const ov = Math.min(Math.floor(gen / 4), 16384), stride = gen - ov, starts = [];
       for (let o = 0; o < n; o += stride) starts.push(o);
       return { nm, nf, F: M.F, T, chunk, trim, gen, ov, stride, starts };
     });
     const distN = four ? Math.ceil(n / 262144) : 0;
-    const wOf = p => p.nm === 'vocals_hq' ? 2.5 : 1; // HQ : réseau voix 2,5× plus lourd
+    const wOf = p => p.nm === 'vocals_hq' ? 2.5 : p.kind === 'scnet' ? 2.4 : 1; // coût relatif d'un segment
     const total = plans.reduce((s, p) => s + p.starts.length * wOf(p), 0) + distN * 0.6; let done = 0;
     const voc = names[0];
     const out = {};
@@ -4083,11 +4149,28 @@ const AIStems = {
       if (!alive()) return;
       if (this.loaded !== p.nm) {
         const mb = this.models[p.nm] || await this.getModel(p.nm);
-        await Promise.all(this.workers.map(w => withTimeout(w.call({ type: 'model', name: p.nm, buf: mb.slice(0), ep: this.ep }), 120000, 'chargement du modèle')));
+        await Promise.all(this.workers.map(w => withTimeout(w.call({ type: 'model', name: p.nm, buf: mb.slice(0), ep: p.kind === 'scnet' ? 'wasm' : this.ep }), 120000, 'chargement du modèle')));
         this.loaded = p.nm;
         if (PULSAR_MOBILE) delete this.models[p.nm]; // relu depuis le stockage de l'appareil la prochaine fois
       }
-      const oL = new Int16Array(n), oR = new Int16Array(n), wgt = wOf(p);
+      const wgt = wOf(p);
+      if (p.kind === 'scnet') {
+        // normalisation du morceau entier (comme à l'entraînement), puis 4 sources × 2 canaux par segment
+        let mu = 0, sd = 1;
+        if (p.norm) { let s1 = 0, s2 = 0; for (let i = 0; i < n; i++) { const v = (mL[i] + mR[i]) * 0.5; s1 += v; s2 += v * v; } mu = s1 / n; sd = Math.sqrt(Math.max(1e-10, s2 / n - mu * mu)); }
+        const acc = [0, 1, 2, 3].map(() => [new Int16Array(n), new Int16Array(n)]);   // drums, bass, other, vocals
+        await runPool(p.starts, o => {
+          const L = new Float32Array(p.chunk), R = new Float32Array(p.chunk), b = Math.min(n, o + p.chunk), k = 1 / sd;
+          for (let j = o; j < b; j++) { L[j - o] = (mL[j] - mu) * k; R[j - o] = (mR[j] - mu) * k; }
+          return [{ type: 'scnet', Lp: p.Lp, T: p.T, gain: sd, L, R }, [L.buffer, R.buffer]];
+        }, (o, r) => {
+          for (let s = 0; s < 4; s++) this.accumulate(acc[s][0], acc[s][1], r.S[2 * s], r.S[2 * s + 1], o, p, n);
+          done += wgt; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
+        }, 0);
+        out.drums = acc[0]; out.bass = acc[1]; out.other = acc[2]; out.vocals_sc = acc[3];
+        continue;
+      }
+      const oL = new Int16Array(n), oR = new Int16Array(n);
       // (essayé : séparer batterie/basse/instruments sur « morceau − voix » → plus de voix résiduelle dans les instruments ;
       //  les réseaux MDX font mieux sur le morceau complet, la répartition du résidu à 4 stems est conservée)
       const VV = null;
@@ -4107,7 +4190,11 @@ const AIStems = {
     }
     if (!alive()) return;
     deck.aiState = 'finishing'; deck.renderPads();
-    let V = out.vocals || out.vocals_hq, D, B, Mel;
+    let V = out.vocals_sc || out.vocals || out.vocals_hq, D, B, Mel;
+    if (out.vocals_sc && out.vocals_hq) {
+      // HQ : moyenne des deux voix (réseaux d'architectures différentes → erreurs en partie indépendantes)
+      for (let c = 0; c < 2; c++) { const a = out.vocals_sc[c], b = out.vocals_hq[c]; for (let i = 0; i < n; i++) a[i] = (a[i] + b[i]) >> 1; }
+    }
     const q = x => x >= 32767 ? 32767 : x <= -32768 ? -32768 : (x + (x > 0 ? 0.5 : -0.5)) | 0;
     if (four) {
       // ---- redistribution du résidu (en parallèle, par blocs alignés) → somme des stems = morceau
@@ -4163,7 +4250,7 @@ const AIStems = {
     this.apply(deck, stems, false, secs, key);
   },
   accumulate(oL, oR, sL, sR, o, p, n) {
-    const first = o === 0, last = o + p.stride >= n, gen = p.gen, ov = p.ov;
+    const first = o === 0, last = p.lastStart != null ? o === p.lastStart : o + p.stride >= n, gen = p.gen, ov = p.ov;
     for (let j = 0; j < gen; j++) {
       const i = o + j; if (i >= n) break;
       let w = 1;
@@ -4356,12 +4443,11 @@ function syncTick() {
 // ===== réglages des stems IA (communs ordinateur / iPhone)
 function aiInfo() {
   const a = AIStems.avail;
-  const g = AIStems.gpu ? `GPU détecté${AIStems.gpuName ? ' (' + AIStems.gpuName + ')' : ''} : Auto = Studio HQ.` : 'Pas d’accélération GPU : Auto = ' + (PULSAR_MOBILE ? 'IA Voix.' : 'IA Studio.');
-  const base = 'Rapide : DSP en quelques secondes. IA Studio : 4 réseaux MDX-Net (voix, batterie, basse, instruments) sur ton appareil, sans envoi ; la somme des stems redonne exactement le morceau. HQ : réseau voix 3× plus fin (plus lent sans GPU). ' + g;
+  const base = 'IA Studio : réseau SCNet (voix, batterie, basse, instruments en une passe), calculé sur ton appareil sans envoi ; la somme des stems redonne exactement le morceau. HQ : SCNet + un 2e réseau dédié à la voix (plus lent). IA Voix : la plus légère. Rapide : DSP en quelques secondes. Modèles : SCNet (Tong et al. 2024, licence MIT), MDX-Net (UVR).';
   return base + (a === false ? ' — Modèles IA introuvables dans cette page.' : '');
 }
 function aiMemInfo() {
-  const c = AIStems.config(), per = c.T >= 256 ? 450 : 220;
+  const sc = aiMode(Settings.stemQuality) !== 'ai-voice', c = AIStems.config(sc), per = sc ? 1000 : c.T >= 256 ? 450 : 220;
   if (c.ep === 'webgpu') return 'Calcul sur la carte graphique (WebGPU) : ≈ 500 Mo de mémoire graphique, le processeur reste libre pour le mix.';
   const th = self.crossOriginIsolated ? Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / c.n) - (c.n > 1 ? 0 : 1))) : 1;
   return `${c.n} worker${c.n > 1 ? 's' : ''}${th > 1 ? ` × ${th} cœurs` : ''} en parallèle · ≈ ${Math.round(c.n * per / 10) * 10} Mo de RAM pendant le calcul. Plus de mémoire = stems IA plus rapides ; l’interface et l’audio restent fluides.`;
@@ -4839,7 +4925,7 @@ function openSettingsM() {
     <div class="opt"><label>Autoplay (enchaîne la piste suivante)</label>${chk('autoplay')}</div>
     <div class="opt"><label>Stems automatiques<small>Séparation locale à chaque chargement. Désactive pour économiser batterie et mémoire.</small></label>${chk('stemsAuto')}</div>
     <h4>Stems</h4>
-    <div class="opt"><label>Qualité des stems<small>${aiInfo()}</small></label>${sel('stemQuality', [['auto', 'Auto (recommandé)'], ['dsp', 'Rapide (DSP)'], ['ai-voice', 'IA Voix'], ['ai-studio', 'IA Studio (4 stems)'], ['ai-hq', 'IA Studio HQ']])}</div>
+    <div class="opt"><label>Qualité des stems<small>${aiInfo()}</small></label>${sel('stemQuality', [['auto', 'Auto (recommandé)'], ['dsp', 'Rapide (DSP)'], ['ai-voice', 'IA Voix'], ['ai-studio', 'IA Studio (SCNet)'], ['ai-hq', 'IA Studio HQ (SCNet + voix)']])}</div>
     <div class="opt"><label>Accélération GPU (WebGPU)<small>Calcule les stems IA sur la carte graphique : 10 à 30× plus rapide. Repli automatique sur le processeur si elle n’est pas compatible.</small></label>${chk('gpu')}</div>
     <div class="opt"><label>Mémoire pour l’IA<small>${aiMemInfo()}</small></label>${sel('aiMem', [['eco', 'Économe'], ['normal', 'Normale'], ['max', 'Maximum']])}</div>
     <div class="opt"><label>Garder les stems IA sur l’appareil<small>Recharger un morceau déjà traité est alors instantané (≈ 160 Mo par morceau de 5 min).</small></label><span style="display:flex;gap:8px;align-items:center">${chk('aiKeep')}<button id="clrStems">Vider</button></span></div>
