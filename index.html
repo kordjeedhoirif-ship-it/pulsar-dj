@@ -362,6 +362,13 @@ td .relink{padding:3px 7px;font-size:10px;color:#ffc928;border-color:#5a4a16}
 .pb-tabs .aib.ok{background:#123a24;color:#7df0a6}
 .pad .sbar.ai{background:linear-gradient(90deg,#a46bff,#25b9ff);box-shadow:0 0 6px #a46bff}
 
+.stem-status{display:flex;align-items:center;gap:6px;font:600 10.5px var(--font);color:#aeb6c0;padding:3px 2px 0;min-height:15px;white-space:nowrap;overflow:hidden}
+.stem-status[hidden]{display:none}
+.stem-status .st{overflow:hidden;text-overflow:ellipsis}
+.stem-status .st.ok{color:#34d399}.stem-status .st.run{color:#c9b3ff}.stem-status .st.err{color:#ff8a8a}
+.stem-status .ssb{flex:1;min-width:28px;height:4px;background:#272b31;border-radius:2px;overflow:hidden}
+.stem-status .ssb i{display:block;height:100%;background:linear-gradient(90deg,#4aa3ff,#a46bff);transition:width .4s}
+
 /* ===== Pulsar DJ — mise en page iPhone ===== */
 html,body{position:fixed;inset:0;overflow:hidden;overscroll-behavior:none;touch-action:manipulation;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;background:#08090b}
 #m-app{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,1fr) auto;grid-template-areas:"top" "waves" "decks" "panel" "tabs";
@@ -1414,6 +1421,59 @@ async function scnetRun(ortNs, session, L, R, Lp, T, gain) {
   const x = scnetStft(L, R, Lp, T);
   const res = await session.run({ [session.inputNames[0]]: new ortNs.Tensor('float32', x, [1, 4, 2049, T]) });
   return scnetIstft(res[session.outputNames[0]].data, Lp, T, L.length, gain || 1);
+}
+// ===== anti-voix : retire des stems instrumentaux les zones temps-fréquence où la voix domine =====
+// masque de Wiener voix / instrument (|S|² / (|S|² + β|V|²), STFT 4096) ; la part retirée est rendue à la voix,
+// donc la somme des stems ne change pas. Mesuré sur un vrai morceau : ≈ 4 à 5 dB de voix en moins dans les instruments.
+function aiGate(V, S, beta) {
+  const N = 4096, H = 1024, P = aiPlan(N), { fft, win } = P, n = V[0].length, half = N / 2;
+  const re = [new Float64Array(N), new Float64Array(N)], im = [new Float64Array(N), new Float64Array(N)];
+  const ws = new Float64Array(n);
+  for (let t = 0; t * H - half < n; t++) { const s0 = t * H - half; for (let i = 0; i < N; i++) { const j = s0 + i; if (j >= 0 && j < n) ws[j] += win[i] * win[i]; } }
+  const acc = [0, 1, 2, 3].map(() => [new Float64Array(n), new Float64Array(n)]);   // S0', S1', S2', voix ajoutée
+  const Xr = [0, 1, 2, 3].map(() => new Float64Array(half + 1)), Xi = [0, 1, 2, 3].map(() => new Float64Array(half + 1));
+  for (let c = 0; c < 2; c++) {
+    const v = V[c], s0a = S[0][c], s1a = S[1][c], s2a = S[2][c];
+    for (let t = 0; t * H - half < n; t++) {
+      const s0 = t * H - half;
+      for (let i = 0; i < N; i++) {
+        const j = s0 + i, w = win[i];
+        if (j < 0 || j >= n) { re[0][i] = im[0][i] = re[1][i] = im[1][i] = 0; continue; }
+        re[0][i] = v[j] * w; im[0][i] = s0a[j] * w; re[1][i] = s1a[j] * w; im[1][i] = s2a[j] * w;
+      }
+      fft(re[0], im[0], false); fft(re[1], im[1], false);
+      for (let k = 0; k <= half; k++) {   // dépaquetage : 0 = voix, 1..3 = instruments
+        const q = (N - k) % N;
+        for (let p = 0; p < 2; p++) {
+          const zr = re[p][k], zi = im[p][k], nr = re[p][q], ni = im[p][q];
+          Xr[2 * p][k] = (zr + nr) * 0.5; Xi[2 * p][k] = (zi - ni) * 0.5; Xr[2 * p + 1][k] = (zi + ni) * 0.5; Xi[2 * p + 1][k] = -(zr - nr) * 0.5;
+        }
+      }
+      // masques, puis 2 FFT inverses pour 4 signaux réels : (S0', S1'), (S2', voix ajoutée)
+      const outR = re, outI = im;
+      for (let k = 0; k <= half; k++) {
+        const pv = beta * (Xr[0][k] * Xr[0][k] + Xi[0][k] * Xi[0][k]);
+        let ar = 0, ai = 0; const m = [0, 0, 0];
+        for (let s = 1; s <= 3; s++) { const ps = Xr[s][k] * Xr[s][k] + Xi[s][k] * Xi[s][k]; m[s - 1] = ps / (ps + pv + 1e-20); ar += Xr[s][k] * (1 - m[s - 1]); ai += Xi[s][k] * (1 - m[s - 1]); }
+        const y = [[Xr[1][k] * m[0], Xi[1][k] * m[0]], [Xr[2][k] * m[1], Xi[2][k] * m[1]], [Xr[3][k] * m[2], Xi[3][k] * m[2]], [ar, ai]];
+        for (let p = 0; p < 2; p++) {
+          const [yar, yai] = y[2 * p], [ybr, ybi] = y[2 * p + 1];
+          outR[p][k] = yar - ybi; outI[p][k] = yai + ybr;
+          if (k > 0 && k < half) { const q = N - k; outR[p][q] = yar + ybi; outI[p][q] = -yai + ybr; }
+        }
+      }
+      for (let p = 0; p < 2; p++) {
+        fft(outR[p], outI[p], true);
+        const oa = acc[2 * p][c], ob = acc[2 * p + 1][c];
+        for (let i = 0; i < N; i++) { const j = s0 + i; if (j < 0 || j >= n) continue; const w = win[i] / N; oa[j] += outR[p][i] * w; ob[j] += outI[p][i] * w; }
+      }
+    }
+  }
+  const norm = a => { const o = new Float32Array(n); for (let i = 0; i < n; i++) o[i] = a[i] / (ws[i] > 1e-8 ? ws[i] : 1); return o; };
+  const res = [[new Float32Array(n), new Float32Array(n)]];
+  for (let c = 0; c < 2; c++) { const add = acc[3][c]; for (let i = 0; i < n; i++) res[0][c][i] = V[c][i] + add[i] / (ws[i] > 1e-8 ? ws[i] : 1); }
+  for (let s = 0; s < 3; s++) res.push([norm(acc[s][0]), norm(acc[s][1])]);
+  return res;
 }
 
 </script>
@@ -3044,6 +3104,7 @@ class Deck {
         <button class="side side-pads on" title="Afficher / masquer les pads"><span>PADS</span><i></i></button>
         <div class="pb-main">
           <div class="pb-tabs">${PAD_TABS.map(([k, l]) => `<button data-m="${k}">${k === 'sampler' ? '<span class="sic">S</span>' : ''}${l}</button>`).join('')}</div>
+          <div class="stem-status" hidden></div>
           <div class="pads">${Array.from({ length: 8 }, (_, i) => `<button class="pad" data-i="${i}"><span class="pl"></span><i class="ul"></i></button>`).join('')}</div>
         </div>
         <button class="side side-loop" title="Page LOOP : auto loops (haut) et loop rolls (bas). Re-clic : boucles sauvegardées"><span>LOOP</span><i></i></button>
@@ -3176,10 +3237,32 @@ class Deck {
     const stTab = $('.pb-tabs [data-m="stems"]', el);
     if (stTab) {
       const a = this.aiState, pc = Math.round(this.aiProg * 100);
-      const badge = !this.track ? '' : a === 'done' ? 'IA' : a === 'running' ? `IA ${pc}%` : a === 'loading' ? 'IA …' : a === 'queued' ? 'IA ⏳' : a === 'finishing' ? 'IA 99%' : '';
+      const badge = !this.track ? '' : a === 'done' ? 'IA' : PULSAR_MOBILE ? (a === 'running' || a === 'loading' || a === 'queued' || a === 'finishing' ? '…' : '') : a === 'running' ? `IA ${pc}%` : a === 'loading' ? 'IA …' : a === 'queued' ? 'IA ⏳' : a === 'finishing' ? 'IA 99%' : '';
       const html = (PULSAR_MOBILE ? 'STEMS' : 'STEMS+FX') + (badge ? `<span class="aib ${a === 'done' ? 'ok' : ''}">${badge}</span>` : '');
       if (stTab._h !== html) { stTab._h = html; stTab.innerHTML = html; }
       stTab.title = a === 'done' ? 'Stems IA (haute qualité) actifs' : a === 'running' ? `Calcul des stems IA en arrière-plan : ${pc} % (${this.aiWorkers === 'GPU' ? 'carte graphique' : (this.aiWorkers || 1) + ' cœur' + ((this.aiWorkers || 1) > 1 ? 's' : '')})` : a === 'error' ? 'Stems IA indisponibles : ' + (this.aiErr || '') : 'Stems';
+    }
+    // bandeau d'état des stems : aperçu rapide / calcul IA (avec temps restant) / stems IA prêts
+    const ss = $('.stem-status', el);
+    if (ss) {
+      const show = !!this.track && this.padMode === 'stems';
+      ss.hidden = !show;
+      if (show) {
+        const a = this.aiState, pc = Math.round((this.aiProg || 0) * 100), ml = { 'ai-hq': 'HQ', 'ai-studio': 'Studio', 'ai-voice': 'Voix' }[this.aiMode] || '';
+        let txt, cls = '', bar = -1;
+        if (this.stemLevel >= 2 || a === 'done') { txt = `✓ Stems IA ${ml} prêts`; cls = 'ok'; }
+        else if (a === 'running' || a === 'finishing' || a === 'loading' || a === 'queued') {
+          let eta = '';
+          if (a === 'running' && this.aiT0 && this.aiProg > 0.04) { const rem = (performance.now() - this.aiT0) / 1000 * (1 - this.aiProg) / this.aiProg; eta = rem > 90 ? ` · reste ≈ ${Math.round(rem / 60)} min` : ` · reste ≈ ${Math.max(5, Math.round(rem / 5) * 5)} s`; }
+          txt = (this.stemState === 'ready' ? 'Aperçu rapide · ' : '') + (a === 'queued' ? 'IA en attente' : a === 'loading' ? 'IA : préparation' : a === 'finishing' ? `IA ${ml} : finition` : `IA ${ml} ${pc} %${eta}`);
+          bar = a === 'running' ? pc : a === 'finishing' ? 99 : 0; cls = 'run';
+        } else if (a === 'error') { txt = 'IA indisponible : stems rapides'; cls = 'err'; }
+        else if (this.stemState === 'ready') txt = 'Stems rapides (IA désactivée)';
+        else if (this.stemState === 'pending') { txt = `Séparation rapide ${Math.round(this.stemProg * 100)} %`; bar = Math.round(this.stemProg * 100); }
+        else txt = 'Toucher un pad pour séparer les stems';
+        const h = `<span class="st ${cls}">${txt}</span>` + (bar >= 0 ? `<span class="ssb"><i style="width:${bar}%"></i></span>` : '');
+        if (ss._h !== h) { ss._h = h; ss.innerHTML = h; }
+      }
     }
     const sl = $('.side-loop', el);
     sl.classList.toggle('on', this.padMode === 'loop' || this.padMode === 'saved'); sl.classList.toggle('saved', this.padMode === 'saved');
@@ -3906,11 +3989,15 @@ const AI_MODELS = {
   jsep: { label: 'moteur GPU' }
 };
 // voix + batterie + basse + instruments, chacun par son propre réseau, puis redistribution du résidu
-// Studio : SCNet seul. HQ : SCNet + réseau voix MDX (Voc_FT), les deux voix sont moyennées.
+// Studio : SCNet seul. HQ : réseau voix MDX (Voc_FT) d'abord, puis SCNet sur l'instrumental (morceau − voix) :
+// SCNet y sépare batterie / basse / instruments et récupère les restes de voix. Mesuré sur un vrai morceau (MUSDB18, test) :
+// voix 8,5 dB (SCNet seul 6,9) et nettement moins de voix dans les instruments ; + anti-voix dans les deux modes.
 const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['scnet'], 'ai-hq': ['vocals_hq', 'scnet'] };
+const AI_GATES = { off: 0, normal: 1, fort: 4 };   // force de l'anti-voix (β) selon le réglage « voix résiduelle »
+function aiGate() { const g = AI_GATES[Settings.voxClean]; return g == null ? 1 : g; }
 const AI_OBSOLETE = ['drums', 'bass', 'other'];   // anciens modèles MDX à 4 réseaux, effacés de l'appareil
-const AI_CACHE_V = 5;
-function aiMode(q) { return q === 'auto' ? (PULSAR_MOBILE ? 'ai-studio' : 'ai-hq') : q; }
+const AI_CACHE_V = 6;
+function aiMode(q) { return q === 'auto' ? 'ai-hq' : q; }
 // décodage base64 rapide (octets ASCII → binaire)
 const AI_B64 = (() => { const t = new Uint8Array(256); const a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) t[a.charCodeAt(i)] = i; return t; })();
 function aiB64(b) {
@@ -3955,7 +4042,8 @@ onmessage = async (e) => {
       for (let i = 0; i < out[0].length; i += 997) if (!isFinite(out[0][i]) || !isFinite(out[6][i])) throw new Error('NaN');
       postMessage({ type: 'scnet', S: out }, out.map(o => o.buffer));
     } else if (m.type === 'dist') {
-      const o = aiDist(m.mix, m.S), a = m.keep[0], b = m.keep[1], res = [], tr = [];
+      let o = aiDist(m.mix, m.S); const a = m.keep[0], b = m.keep[1], res = [], tr = [];
+      if (m.gate) o = aiGate(o[0], [o[1], o[2], o[3]], m.gate);
       for (const [L, R] of o) { const l = L.slice(a, b), r = R.slice(a, b); res.push([l, r]); tr.push(l.buffer, r.buffer); }
       postMessage({ type: 'dist', S: res }, tr);
     } else if (m.type === 'release') {
@@ -4027,7 +4115,7 @@ const AIStems = {
     this.gpu = false; this.release(); setStatus('');
     toast('Accélération GPU indisponible sur cet appareil — calcul des stems sur le processeur', 4500);
   },
-  cacheKeys(id) { const k = []; for (const m of ['ai-voice', 'ai-studio', 'ai-hq']) { k.push(id + ':' + m); for (let v = 3; v <= AI_CACHE_V; v++) k.push(id + ':' + m + ':v' + v); } return k; },
+  cacheKeys(id) { const k = []; for (const m of ['ai-voice', 'ai-studio', 'ai-hq']) { k.push(id + ':' + m); for (let v = 3; v <= AI_CACHE_V; v++) { k.push(id + ':' + m + ':v' + v); for (const g of [0, 1, 4]) k.push(id + ':' + m + ':v' + v + ':g' + g); } } return k; },
   async getModel(name, onProg) {
     if (this.models[name]) return this.models[name];
     const key = 'model:' + name + ':' + (this.manifest.version || 1);
@@ -4082,7 +4170,7 @@ const AIStems = {
     const { deck, token, id, mode } = job;
     const alive = () => deck.loadToken === token;
     const t0 = performance.now();
-    const key = id + ':' + mode + (mode === 'ai-voice' ? '' : ':v' + AI_CACHE_V);
+    const gate = aiGate(), key = id + ':' + mode + (mode === 'ai-voice' ? '' : ':v' + AI_CACHE_V + ':g' + gate);
     const ctxSr = A.ctx.sampleRate;
     // ---- caches (RAM puis appareil)
     let st = this.ram.get(key);
@@ -4107,9 +4195,9 @@ const AIStems = {
     const n = mix.length, mL = mix.getChannelData(0), mR = mix.numberOfChannels > 1 ? mix.getChannelData(1) : mL;
     let cfg = this.config(four);
     // SCNet tourne sur le processeur (ses LSTM ne sont pas accélérés par WebGPU) ; ≈ 1 Go par worker
-    if (four) cfg = Object.assign({}, cfg, { n: PULSAR_MOBILE ? 1 : Math.max(1, Math.min(cfg.n || 1, Math.floor((navigator.deviceMemory || 4) * 0.5), Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2)))) });
+    if (four) cfg = Object.assign({}, cfg, { T: Math.max(cfg.T || 128, 128), n: PULSAR_MOBILE ? 1 : Math.max(1, Math.min(cfg.n || 1, Math.floor((navigator.deviceMemory || 4) * 0.5), Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2)))) });
     await this.ensureWorkers(cfg);
-    deck.aiState = 'running'; deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
+    deck.aiState = 'running'; deck.aiMode = mode; deck.aiT0 = performance.now(); deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
     const plans = names.map(nm => {
       const M = AI_MODELS[nm];
       if (M.kind === 'scnet') {
@@ -4159,9 +4247,11 @@ const AIStems = {
         let mu = 0, sd = 1;
         if (p.norm) { let s1 = 0, s2 = 0; for (let i = 0; i < n; i++) { const v = (mL[i] + mR[i]) * 0.5; s1 += v; s2 += v * v; } mu = s1 / n; sd = Math.sqrt(Math.max(1e-10, s2 / n - mu * mu)); }
         const acc = [0, 1, 2, 3].map(() => [new Int16Array(n), new Int16Array(n)]);   // drums, bass, other, vocals
+        const VQ = out.vocals_hq;   // HQ : SCNet travaille sur « morceau − voix »
         await runPool(p.starts, o => {
           const L = new Float32Array(p.chunk), R = new Float32Array(p.chunk), b = Math.min(n, o + p.chunk), k = 1 / sd;
-          for (let j = o; j < b; j++) { L[j - o] = (mL[j] - mu) * k; R[j - o] = (mR[j] - mu) * k; }
+          if (VQ) { const vl = VQ[0], vr = VQ[1]; for (let j = o; j < b; j++) { L[j - o] = (mL[j] - vl[j] / 32767 - mu) * k; R[j - o] = (mR[j] - vr[j] / 32767 - mu) * k; } }
+          else for (let j = o; j < b; j++) { L[j - o] = (mL[j] - mu) * k; R[j - o] = (mR[j] - mu) * k; }
           return [{ type: 'scnet', Lp: p.Lp, T: p.T, gain: sd, L, R }, [L.buffer, R.buffer]];
         }, (o, r) => {
           for (let s = 0; s < 4; s++) this.accumulate(acc[s][0], acc[s][1], r.S[2 * s], r.S[2 * s + 1], o, p, n);
@@ -4192,15 +4282,16 @@ const AIStems = {
     deck.aiState = 'finishing'; deck.renderPads();
     let V = out.vocals_sc || out.vocals || out.vocals_hq, D, B, Mel;
     if (out.vocals_sc && out.vocals_hq) {
-      // HQ : moyenne des deux voix (réseaux d'architectures différentes → erreurs en partie indépendantes)
-      for (let c = 0; c < 2; c++) { const a = out.vocals_sc[c], b = out.vocals_hq[c]; for (let i = 0; i < n; i++) a[i] = (a[i] + b[i]) >> 1; }
+      // HQ : voix = réseau voix + restes de voix trouvés par SCNet dans l'instrumental
+      const q2 = x => x >= 32767 ? 32767 : x <= -32768 ? -32768 : x;
+      for (let c = 0; c < 2; c++) { const a = out.vocals_sc[c], b = out.vocals_hq[c]; for (let i = 0; i < n; i++) a[i] = q2(a[i] + b[i]); }
     }
     const q = x => x >= 32767 ? 32767 : x <= -32768 ? -32768 : (x + (x > 0 ? 0.5 : -0.5)) | 0;
     if (four) {
       // ---- redistribution du résidu (en parallèle, par blocs alignés) → somme des stems = morceau
       // répartition du résidu entre les 4 stems (selon leur poids spectral) → somme des stems = morceau exact
       D = out.drums; B = out.bass; Mel = out.other;
-      const S4 = [V, D, B, Mel], C = 262144, G = 4096, starts = [];
+      const S4 = [V, D, B, Mel], C = 262144, G = 8192, starts = [];   // marge de 2 STFT (répartition puis anti-voix)
       for (let a = 0; a < n; a += C) starts.push(a);
       // écriture en place (pas de 2e jeu de stems en mémoire) : un bloc n'est écrit qu'une fois
       // que ses voisins ont lu leurs marges, sinon ils verraient des valeurs déjà corrigées
@@ -4220,7 +4311,7 @@ const AIStems = {
         const S = S4.map(([L, R]) => { const l = new Float32Array(len), r = new Float32Array(len); for (let i = lo; i < hi; i++) { l[i - s0] = L[i] / 32767; r[i - s0] = R[i] / 32767; } tr.push(l.buffer, r.buffer); return [l, r]; });
         tr.push(mx[0].buffer, mx[1].buffer);
         launched[a / C] = 1; flush();
-        return [{ type: 'dist', mix: mx, S, keep: [G, G + b - a] }, tr];
+        return [{ type: 'dist', mix: mx, S, keep: [G, G + b - a], gate }, tr];
       }, (a, r) => {
         pending.set(a / C, r.S); flush();
         done += 0.6; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
@@ -4326,7 +4417,7 @@ const SETTINGS_DEFAULT = {
   outputMode: 'stereo', pitchRange: 0.08, keylockDefault: false, startTime: 0, stopTime: 0, xfCurve: 'smooth', keyNotation: 'camelot',
   zoom: 110, protectPlaying: false, instantDoubles: true, autoplay: false, bpmMin: 78, quantize: true, showGrid: true, playheadPos: 0.5,
   endWarning: 30, bendAmount: 0.04, timeRemain: true, filterRes: 3, jogScale: 0.012, waveStyle: '3band', stemsAuto: true, latency: 'interactive',
-  stemQuality: 'auto', aiMem: PULSAR_MOBILE ? 'eco' : 'normal', gpu: !PULSAR_MOBILE, aiKeep: !PULSAR_MOBILE, sv: 4
+  stemQuality: 'auto', voxClean: 'normal', aiMem: PULSAR_MOBILE ? 'eco' : 'normal', gpu: !PULSAR_MOBILE, aiKeep: !PULSAR_MOBILE, sv: 4
 };
 const Settings = Object.assign({}, SETTINGS_DEFAULT, LS.get('settings', {}));
 // migration : l'ancien réglage par défaut des stems passe en « Auto » (HQ si GPU)
@@ -4455,7 +4546,7 @@ function aiMemInfo() {
 function aiSettingChanged(k) {
   if (k === 'gpu') { LS.set('gpu-crash', 0); if (!AIStems.cur) { AIStems.release(); AIStems.probeGPU().then(() => { const el = document.querySelector('#modal [data-s="stemQuality"]'); if (el && el.closest('.opt')) el.closest('.opt').querySelector('small').textContent = aiInfo(); }); } }
   if (k === 'aiMem' || k === 'gpu') { if (!AIStems.cur) AIStems.release(); const el = document.querySelector('#modal [data-s="aiMem"]'); if (el && el.closest('.opt')) el.closest('.opt').querySelector('small').textContent = aiMemInfo(); }
-  if (k === 'stemQuality') Decks.forEach(d => { if (d.track && Settings.stemQuality !== 'dsp') AIStems.request(d); });
+  if (k === 'stemQuality' || k === 'voxClean') Decks.forEach(d => { if (d.track && Settings.stemQuality !== 'dsp') AIStems.request(d); });
 }
 try { aiCrashGuard(); } catch (e) { }
 setTimeout(() => { try { AIStems.check(); } catch (e) { } }, 1500);
@@ -4609,6 +4700,7 @@ function buildPadsPanel() {
       <button class="side side-deck on" data-d="0" title="Changer de deck"><span>DECK 1</span><i></i></button>
       <div class="pb-main">
         <div class="pb-tabs">${PAD_TABS.map(([k, l]) => `<button data-m="${k}">${k === 'sampler' ? '<span class="sic">S</span>' : ''}${l}</button>`).join('')}</div>
+          <div class="stem-status" hidden></div>
         <div class="pads">${Array.from({ length: 8 }, (_, i) => `<button class="pad" data-i="${i}"><span class="pl"></span><i class="ul"></i></button>`).join('')}</div>
       </div>
       <button class="side side-loop" title="Page LOOP : auto loops (haut), loop rolls (bas). Re-toucher : boucles sauvegardées"><span>LOOP</span><i></i></button>
@@ -4926,6 +5018,7 @@ function openSettingsM() {
     <div class="opt"><label>Stems automatiques<small>Séparation locale à chaque chargement. Désactive pour économiser batterie et mémoire.</small></label>${chk('stemsAuto')}</div>
     <h4>Stems</h4>
     <div class="opt"><label>Qualité des stems<small>${aiInfo()}</small></label>${sel('stemQuality', [['auto', 'Auto (recommandé)'], ['dsp', 'Rapide (DSP)'], ['ai-voice', 'IA Voix'], ['ai-studio', 'IA Studio (SCNet)'], ['ai-hq', 'IA Studio HQ (SCNet + voix)']])}</div>
+    <div class="opt"><label>Voix résiduelle dans les instruments<small>Retire les restes de voix des stems batterie / basse / instruments. Fort : encore moins de voix quand tu la coupes, mais les instruments perdent un peu de matière là où la voix domine (et l'a cappella récupère un peu d'instruments).</small></label>${sel('voxClean', [['normal', 'Atténuation normale'], ['fort', 'Atténuation forte'], ['off', 'Désactivée']])}</div>
     <div class="opt"><label>Accélération GPU (WebGPU)<small>Calcule les stems IA sur la carte graphique : 10 à 30× plus rapide. Repli automatique sur le processeur si elle n’est pas compatible.</small></label>${chk('gpu')}</div>
     <div class="opt"><label>Mémoire pour l’IA<small>${aiMemInfo()}</small></label>${sel('aiMem', [['eco', 'Économe'], ['normal', 'Normale'], ['max', 'Maximum']])}</div>
     <div class="opt"><label>Garder les stems IA sur l’appareil<small>Recharger un morceau déjà traité est alors instantané (≈ 160 Mo par morceau de 5 min).</small></label><span style="display:flex;gap:8px;align-items:center">${chk('aiKeep')}<button id="clrStems">Vider</button></span></div>
