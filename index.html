@@ -369,6 +369,13 @@ td .relink{padding:3px 7px;font-size:10px;color:#ffc928;border-color:#5a4a16}
 .stem-status .ssb{flex:1;min-width:28px;height:4px;background:#272b31;border-radius:2px;overflow:hidden}
 .stem-status .ssb i{display:block;height:100%;background:linear-gradient(90deg,#4aa3ff,#a46bff);transition:width .4s}
 
+.pad.padfx{flex-direction:column;gap:2px;border-color:color-mix(in srgb,var(--pc) 45%,#2c3037);background:linear-gradient(#1d2026,#16181c)}
+.pad.padfx .pl{color:color-mix(in srgb,var(--pc) 70%,#fff);font-weight:700}
+.pad.padfx .fxs{font:600 9.5px var(--font);color:#8b93a0}
+.pad.padfx.on{background:var(--pc);border-color:var(--pc);box-shadow:0 0 14px color-mix(in srgb,var(--pc) 60%,transparent)}
+.pad.padfx.on .pl,.pad.padfx.on .fxs{color:#0b0d10}
+.pad.padfx.latch::after{content:'';position:absolute;top:4px;right:4px;width:6px;height:6px;border-radius:50%;background:#0b0d10}
+
 /* ===== Pulsar DJ — mise en page iPhone ===== */
 html,body{position:fixed;inset:0;overflow:hidden;overscroll-behavior:none;touch-action:manipulation;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;background:#08090b}
 #m-app{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto minmax(0,1fr) auto;grid-template-areas:"top" "waves" "decks" "panel" "tabs";
@@ -2049,6 +2056,55 @@ class FxSlot {
   }
 }
 
+// ===== Pad FX : 8 effets sur les pads (maintenir = actif, appui bref = verrouillé), un jeu par deck =====
+// [type, nom, réglage affiché, fraction de temps (beat), profondeur, couleur]
+const PAD_FX = [
+  ['echo', 'Écho', '1/2', 0.5, 0.6, '#4aa3ff'], ['pingpong', 'Ping Pong', '3/4', 0.75, 0.55, '#38d1c4'],
+  ['reverb', 'Réverb', '', 1, 0.55, '#9b7bff'], ['lpf', 'Filtre ↓', 'balayage', 1, 0.62, '#ffb02e'],
+  ['hpf', 'Filtre ↑', 'balayage', 1, 0.6, '#ff7a45'], ['flanger', 'Flanger', '', 1, 0.6, '#e45cff'],
+  ['roll', 'Roll', '1/8', 0.125, 0, '#34d399'], ['gate', 'Trans', '1/8', 0.5, 0.8, '#ff4f7b']
+];
+class PadFxChain {
+  constructor() {
+    const ctx = A.ctx;
+    this.input = ctx.createGain(); this.output = ctx.createGain(); this.units = []; this.on = PAD_FX.map(() => false);
+    let prev = this.input;
+    PAD_FX.forEach(([type]) => {
+      if (type === 'roll') { this.units.push(null); return; }
+      // l'effet n'est créé qu'au premier usage (pas de calcul pour les effets jamais utilisés)
+      const u = { type, fx: null, dry: ctx.createGain(), send: ctx.createGain(), wet: ctx.createGain(), next: ctx.createGain(), sweep: 0 };
+      u.send.gain.value = 0; u.wet.gain.value = 0;
+      prev.connect(u.dry); u.dry.connect(u.next); prev.connect(u.send); u.wet.connect(u.next);
+      this.units.push(u); prev = u.next;
+    });
+    prev.connect(this.output);
+  }
+  set(i, on, spb) {
+    const u = this.units[i], def = PAD_FX[i], t = A.ctx.currentTime;
+    this.on[i] = on;
+    if (!u) return;
+    if (!u.fx) { u.fx = createEffect(u.type); u.send.connect(u.fx.in); u.fx.out.connect(u.wet); }
+    const beat = Math.max(0.02, (spb || 0.5) * def[3]), ins = u.fx.mode === 'insert';
+    clearInterval(u.sweep); u.sweep = 0;
+    if (on) {
+      u.fx.set(def[4], beat);
+      if (u.type === 'lpf' || u.type === 'hpf') {
+        // balayage : le filtre se ferme progressivement tant que le pad est tenu (≈ 2 temps)
+        const t0 = performance.now(), dur = Math.max(400, (spb || 0.5) * 2000), d0 = u.type === 'lpf' ? 0.25 : 0.3;
+        u.fx.set(d0, beat);
+        u.sweep = setInterval(() => { const k = Math.min(1, (performance.now() - t0) / dur); u.fx.set(d0 + (def[4] - d0 + 0.15) * k, beat); if (k >= 1) { clearInterval(u.sweep); u.sweep = 0; } }, 40);
+      }
+      u.send.gain.setTargetAtTime(1, t, 0.006);
+      u.wet.gain.setTargetAtTime(ins ? 1 : 0.15 + def[4] * 0.85, t, 0.006);
+      if (ins) u.dry.gain.setTargetAtTime(0, t, 0.006);
+    } else {
+      u.send.gain.setTargetAtTime(0, t, 0.01);   // écho / réverb : la traîne continue de résonner
+      if (ins) { u.dry.gain.setTargetAtTime(1, t, 0.01); u.wet.gain.setTargetAtTime(0, t, 0.01); }
+    }
+  }
+  allOff(spb) { this.on.forEach((v, i) => { if (v) this.set(i, false, spb); }); }
+}
+
 // unité FX : 3 slots, instanciée pour chaque deck
 class FxUnit {
   constructor(idx) {
@@ -2596,7 +2652,7 @@ class Overview {
 }
 
 // ===== platine =====
-const PAD_TABS = [['hotcue', 'HOTCUES'], ['stems', PULSAR_MOBILE ? 'STEMS' : 'STEMS+FX'], ['slicer', 'SLICER'], ['sampler', 'SAMPLER']];
+const PAD_TABS = [['hotcue', 'HOTCUES'], ['stems', PULSAR_MOBILE ? 'STEMS' : 'STEMS+FX'], ['padfx', 'FX'], ['sampler', 'SAMPLER']];
 // page LOOP : rangée du haut = auto loops, rangée du bas = loop rolls
 const LOOP_PADS = [[1, 'auto'], [2, 'auto'], [4, 'auto'], [8, 'auto'], [1 / 16, 'roll'], [1 / 8, 'roll'], [1 / 4, 'roll'], [1 / 2, 'roll']];
 const STEM_ICONS = {
@@ -2976,6 +3032,7 @@ class Deck {
         this.applyStemGains(); return this.renderPads();
       }
       case 'slicer': return this.sliceDown(i);
+      case 'padfx': return this.padFxDown(i);
       case 'sampler': Sampler.play(i); return;
     }
   }
@@ -2984,10 +3041,33 @@ class Deck {
       case 'hotcue': return this.hotUp(i);
       case 'loop': if (LOOP_PADS[i][1] === 'roll') { this.held.delete('p' + i); this.rollUp('p' + i); this.renderPads(); } return;
       case 'slicer': return this.sliceUp(i);
+      case 'padfx': return this.padFxUp(i);
       case 'sampler': Sampler.release(i); return;
     }
   }
+  // ---- Pad FX : maintenir = effet actif pendant l'appui ; appui bref = effet verrouillé (re-toucher pour couper)
+  padFxDown(i) {
+    if (!this.padFx) return;
+    const spb = this.spb || 0.5, type = PAD_FX[i][0];
+    if (type === 'roll') { if (!this.track) return; this.held.add('p' + i); this.rollDown(PAD_FX[i][3], 'fx' + i); return this.renderPads(); }
+    this.fxLatch = this.fxLatch || {};
+    if (this.fxLatch[i]) { this.fxLatch[i] = false; this.padFx.set(i, false, spb); this.fxDownT = null; return this.renderPads(); }
+    this.fxDownT = this.fxDownT || {}; this.fxDownT[i] = performance.now();
+    this.padFx.set(i, true, spb); this.renderPads();
+  }
+  padFxUp(i) {
+    if (!this.padFx) return;
+    const type = PAD_FX[i][0];
+    if (type === 'roll') { this.held.delete('p' + i); this.rollUp('fx' + i); return this.renderPads(); }
+    const t0 = this.fxDownT && this.fxDownT[i];
+    if (t0 == null) return;
+    this.fxDownT[i] = null;
+    if (performance.now() - t0 < 260) { this.fxLatch[i] = true; return this.renderPads(); }   // appui bref : on garde l'effet
+    this.padFx.set(i, false, this.spb || 0.5); this.renderPads();
+  }
   setPadMode(m) {
+    if (m === 'slicer') m = 'padfx';
+    if (this.padMode === 'padfx' && m !== 'padfx' && this.padFx) { this.padFx.allOff(this.spb); this.fxLatch = {}; }
     if (this.sliceHeld >= 0) this.sliceUp(this.sliceHeld);
     this.padMode = m; this.renderPads();
   }
@@ -3299,6 +3379,15 @@ class Deck {
           return;
         }
         case 'slicer': set = !!(tr && this.bpm); col = SLICE_COLORS[i]; txt = `Slice ${i + 1}`; active = this.held.has('s' + i); cur = this.curSlice === i; b.title = 'Maintenir : rejoue cette tranche (1 temps) en boucle'; break;
+        case 'padfx': {
+          const [type, name, sub, , , c] = PAD_FX[i], on = type === 'roll' ? this.held.has('p' + i) : !!(this.padFx && this.padFx.on[i]);
+          const kind = 'padfx' + (on ? ' on' : '') + (this.fxLatch && this.fxLatch[i] ? ' latch' : '');
+          const html = `<span class="pl">${name}</span>` + (sub ? `<span class="fxs">${sub}</span>` : '');
+          if (b.dataset.kind !== kind || b._html !== html) { b.dataset.kind = kind; b._html = html; b.innerHTML = html; }
+          b.className = 'pad ' + kind; b.style.setProperty('--pc', c);
+          b.title = type === 'roll' ? 'Maintenir : répète 1/8 de temps (la lecture reprend où elle en serait)' : `${name} : maintenir pour l'effet, appui bref pour le verrouiller (re-toucher pour couper)`;
+          return;
+        }
         case 'sampler': { const s = Sampler.slots[i]; if (s) { txt = s.name; set = !!s.buffer; col = '#ffc928'; active = !!s.src; } break; }
       }
       if (b.dataset.kind !== 'std') { b.dataset.kind = 'std'; b._html = ''; b.className = 'pad'; b.innerHTML = '<span class="pl"></span><i class="ul"></i>'; }
@@ -4847,7 +4936,8 @@ function buildFxPanel() {
     const ch = d.channel;
     ch.fxIn.connect(FxUnits[0].chains[di].input);
     FxUnits[0].chains[di].output.connect(FxUnits[1].chains[di].input);
-    FxUnits[1].chains[di].output.connect(ch.fxOut);
+    d.padFx = new PadFxChain();
+    FxUnits[1].chains[di].output.connect(d.padFx.input); d.padFx.output.connect(ch.fxOut);
   });
   fxApply();
   // sampler : sons et remplacement
