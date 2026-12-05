@@ -1,5 +1,5 @@
 // Service worker Pulsar DJ : mode hors ligne + isolation (SharedArrayBuffer pour l'IA multi-cœurs)
-const CACHE = 'pulsar-dj-a9e329db26';
+const CACHE = 'pulsar-dj-d3283152a8';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
   'ort/ort.wasm.min.js', 'ort/ort-wasm-simd-threaded.wasm', 'ort/ort-wasm-simd-threaded.mjs', 'models/manifest.json'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });

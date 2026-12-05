@@ -1432,7 +1432,8 @@ async function scnetRun(ortNs, session, L, R, Lp, T, gain) {
 // ===== anti-voix : retire des stems instrumentaux les zones temps-fréquence où la voix domine =====
 // masque de Wiener voix / instrument (|S|² / (|S|² + β|V|²), STFT 4096) ; la part retirée est rendue à la voix,
 // donc la somme des stems ne change pas. Mesuré sur un vrai morceau : ≈ 4 à 5 dB de voix en moins dans les instruments.
-function aiGate(V, S, beta) {
+function aiGate(V, S, beta, betaD) {
+  betaD = betaD || 0;
   const N = 4096, H = 1024, P = aiPlan(N), { fft, win } = P, n = V[0].length, half = N / 2;
   const re = [new Float64Array(N), new Float64Array(N)], im = [new Float64Array(N), new Float64Array(N)];
   const ws = new Float64Array(n);
@@ -1459,10 +1460,20 @@ function aiGate(V, S, beta) {
       // masques, puis 2 FFT inverses pour 4 signaux réels : (S0', S1'), (S2', voix ajoutée)
       const outR = re, outI = im;
       for (let k = 0; k <= half; k++) {
-        const pv = beta * (Xr[0][k] * Xr[0][k] + Xi[0][k] * Xi[0][k]);
-        let ar = 0, ai = 0; const m = [0, 0, 0];
-        for (let s = 1; s <= 3; s++) { const ps = Xr[s][k] * Xr[s][k] + Xi[s][k] * Xi[s][k]; m[s - 1] = ps / (ps + pv + 1e-20); ar += Xr[s][k] * (1 - m[s - 1]); ai += Xi[s][k] * (1 - m[s - 1]); }
-        const y = [[Xr[1][k] * m[0], Xi[1][k] * m[0]], [Xr[2][k] * m[1], Xi[2][k] * m[1]], [Xr[3][k] * m[2], Xi[3][k] * m[2]], [ar, ai]];
+        const xvr = Xr[0][k], xvi = Xi[0][k], pv = beta * (xvr * xvr + xvi * xvi);
+        let ar = 0, ai = 0; const gr = [0, 0, 0], gi = [0, 0, 0];
+        for (let s = 1; s <= 3; s++) {
+          const ps = Xr[s][k] * Xr[s][k] + Xi[s][k] * Xi[s][k], m = beta > 0 ? ps / (ps + pv + 1e-20) : 1;
+          gr[s - 1] = Xr[s][k] * m; gi[s - 1] = Xi[s][k] * m; ar += Xr[s][k] * (1 - m); ai += Xi[s][k] * (1 - m);
+        }
+        if (betaD > 0) {
+          // nettoyage du beat : là où voix + mélodie dominent la batterie, cette part retourne à la voix / mélodie
+          const vr = xvr + ar, vi = xvi + ai, dr = gr[0], di = gi[0], mr = gr[2], mi = gi[2];
+          const pd = dr * dr + di * di, sr = vr + mr, si = vi + mi, md = pd / (pd + betaD * (sr * sr + si * si) + 1e-20);
+          const rr = dr * (1 - md), ri = di * (1 - md), pa = vr * vr + vi * vi, pb = mr * mr + mi * mi, wv = pa / (pa + pb + 1e-20);
+          gr[0] = dr * md; gi[0] = di * md; ar += rr * wv; ai += ri * wv; gr[2] = mr + rr * (1 - wv); gi[2] = mi + ri * (1 - wv);
+        }
+        const y = [[gr[0], gi[0]], [gr[1], gi[1]], [gr[2], gi[2]], [ar, ai]];
         for (let p = 0; p < 2; p++) {
           const [yar, yai] = y[2 * p], [ybr, ybi] = y[2 * p + 1];
           outR[p][k] = yar - ybi; outI[p][k] = yai + ybr;
@@ -4082,8 +4093,11 @@ const AI_MODELS = {
 // SCNet y sépare batterie / basse / instruments et récupère les restes de voix. Mesuré sur un vrai morceau (MUSDB18, test) :
 // voix 8,5 dB (SCNet seul 6,9) et nettement moins de voix dans les instruments ; + anti-voix dans les deux modes.
 const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['scnet'], 'ai-hq': ['vocals_hq', 'scnet'] };
-const AI_GATES = { off: 0, normal: 1, fort: 4 };   // force de l'anti-voix (β) selon le réglage « voix résiduelle »
-function aiGate() { const g = AI_GATES[Settings.voxClean]; return g == null ? 1 : g; }
+// nettoyage des stems : [anti-voix dans les instruments, nettoyage du beat (voix + mélodie dans la batterie)]
+// mesuré sur un vrai extrait : normal = voix −4,8 dB dans beat+instruments, mélodie −4,6 dB dans le beat seul ; fort = −6,6 / −6,5 dB
+const AI_GATES = { off: [0, 0], normal: [1, 0.25], fort: [4, 1] };
+function aiGate() { return (AI_GATES[Settings.voxClean] || AI_GATES.normal)[0]; }
+function aiGateD() { return (AI_GATES[Settings.voxClean] || AI_GATES.normal)[1]; }
 const AI_OBSOLETE = ['drums', 'bass', 'other'];   // anciens modèles MDX à 4 réseaux, effacés de l'appareil
 const AI_CACHE_V = 6;
 function aiMode(q) { return q === 'auto' ? 'ai-hq' : q; }
@@ -4132,7 +4146,7 @@ onmessage = async (e) => {
       postMessage({ type: 'scnet', S: out }, out.map(o => o.buffer));
     } else if (m.type === 'dist') {
       let o = aiDist(m.mix, m.S); const a = m.keep[0], b = m.keep[1], res = [], tr = [];
-      if (m.gate) o = aiGate(o[0], [o[1], o[2], o[3]], m.gate);
+      if (m.gate || m.gateD) o = aiGate(o[0], [o[1], o[2], o[3]], m.gate || 0, m.gateD || 0);
       for (const [L, R] of o) { const l = L.slice(a, b), r = R.slice(a, b); res.push([l, r]); tr.push(l.buffer, r.buffer); }
       postMessage({ type: 'dist', S: res }, tr);
     } else if (m.type === 'release') {
@@ -4204,7 +4218,7 @@ const AIStems = {
     this.gpu = false; this.release(); setStatus('');
     toast('Accélération GPU indisponible sur cet appareil — calcul des stems sur le processeur', 4500);
   },
-  cacheKeys(id) { const k = []; for (const m of ['ai-voice', 'ai-studio', 'ai-hq']) { k.push(id + ':' + m); for (let v = 3; v <= AI_CACHE_V; v++) { k.push(id + ':' + m + ':v' + v); for (const g of [0, 1, 4]) k.push(id + ':' + m + ':v' + v + ':g' + g); } } return k; },
+  cacheKeys(id) { const k = []; for (const m of ['ai-voice', 'ai-studio', 'ai-hq']) { k.push(id + ':' + m); for (let v = 3; v <= AI_CACHE_V; v++) { k.push(id + ':' + m + ':v' + v); for (const g of [0, 1, 4]) { k.push(id + ':' + m + ':v' + v + ':g' + g); for (const d of [0, 0.25, 1]) k.push(id + ':' + m + ':v' + v + ':g' + g + ':d' + d); } } } return k; },
   async getModel(name, onProg) {
     if (this.models[name]) return this.models[name];
     const key = 'model:' + name + ':' + (this.manifest.version || 1);
@@ -4259,7 +4273,7 @@ const AIStems = {
     const { deck, token, id, mode } = job;
     const alive = () => deck.loadToken === token;
     const t0 = performance.now();
-    const gate = aiGate(), key = id + ':' + mode + (mode === 'ai-voice' ? '' : ':v' + AI_CACHE_V + ':g' + gate);
+    const gate = aiGate(), gateD = aiGateD(), key = id + ':' + mode + (mode === 'ai-voice' ? '' : ':v' + AI_CACHE_V + ':g' + gate + ':d' + gateD);
     const ctxSr = A.ctx.sampleRate;
     // ---- caches (RAM puis appareil)
     let st = this.ram.get(key);
@@ -4400,7 +4414,7 @@ const AIStems = {
         const S = S4.map(([L, R]) => { const l = new Float32Array(len), r = new Float32Array(len); for (let i = lo; i < hi; i++) { l[i - s0] = L[i] / 32767; r[i - s0] = R[i] / 32767; } tr.push(l.buffer, r.buffer); return [l, r]; });
         tr.push(mx[0].buffer, mx[1].buffer);
         launched[a / C] = 1; flush();
-        return [{ type: 'dist', mix: mx, S, keep: [G, G + b - a], gate }, tr];
+        return [{ type: 'dist', mix: mx, S, keep: [G, G + b - a], gate, gateD }, tr];
       }, (a, r) => {
         pending.set(a / C, r.S); flush();
         done += 0.6; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
@@ -5108,7 +5122,7 @@ function openSettingsM() {
     <div class="opt"><label>Stems automatiques<small>Séparation locale à chaque chargement. Désactive pour économiser batterie et mémoire.</small></label>${chk('stemsAuto')}</div>
     <h4>Stems</h4>
     <div class="opt"><label>Qualité des stems<small>${aiInfo()}</small></label>${sel('stemQuality', [['auto', 'Auto (recommandé)'], ['dsp', 'Rapide (DSP)'], ['ai-voice', 'IA Voix'], ['ai-studio', 'IA Studio (SCNet)'], ['ai-hq', 'IA Studio HQ (SCNet + voix)']])}</div>
-    <div class="opt"><label>Voix résiduelle dans les instruments<small>Retire les restes de voix des stems batterie / basse / instruments. Fort : encore moins de voix quand tu la coupes, mais les instruments perdent un peu de matière là où la voix domine (et l'a cappella récupère un peu d'instruments).</small></label>${sel('voxClean', [['normal', 'Atténuation normale'], ['fort', 'Atténuation forte'], ['off', 'Désactivée']])}</div>
+    <div class="opt"><label>Nettoyage des stems<small>Retire les restes de voix des instruments et les restes de voix / mélodie du beat. Fort : encore moins de fuites, mais chaque stem perd un peu de matière là où un autre domine. Désactivé : son le plus naturel, plus de fuites.</small></label>${sel('voxClean', [['normal', 'Normal'], ['fort', 'Fort'], ['off', 'Désactivé']])}</div>
     <div class="opt"><label>Accélération GPU (WebGPU)<small>Calcule les stems IA sur la carte graphique : 10 à 30× plus rapide. Repli automatique sur le processeur si elle n’est pas compatible.</small></label>${chk('gpu')}</div>
     <div class="opt"><label>Mémoire pour l’IA<small>${aiMemInfo()}</small></label>${sel('aiMem', [['eco', 'Économe'], ['normal', 'Normale'], ['max', 'Maximum']])}</div>
     <div class="opt"><label>Garder les stems IA sur l’appareil<small>Recharger un morceau déjà traité est alors instantané (≈ 160 Mo par morceau de 5 min).</small></label><span style="display:flex;gap:8px;align-items:center">${chk('aiKeep')}<button id="clrStems">Vider</button></span></div>
