@@ -3341,11 +3341,12 @@ class Deck {
       if (show) {
         const a = this.aiState, pc = Math.round((this.aiProg || 0) * 100), ml = { 'ai-hq': 'HQ', 'ai-studio': 'Studio', 'ai-voice': 'Voix' }[this.aiMode] || '';
         let txt, cls = '', bar = -1;
-        if (this.stemLevel >= 2 || a === 'done') { txt = `✓ Stems IA ${ml} prêts`; cls = 'ok'; }
-        else if (a === 'running' || a === 'finishing' || a === 'loading' || a === 'queued') {
+        const busy = a === 'running' || a === 'finishing' || a === 'loading' || a === 'queued';
+        if (a === 'done' || (this.stemLevel >= 2 && !busy)) { txt = `✓ Stems IA ${ml} prêts`; cls = 'ok'; }
+        else if (busy) {
           let eta = '';
           if (a === 'running' && this.aiT0 && this.aiProg > 0.04) { const rem = (performance.now() - this.aiT0) / 1000 * (1 - this.aiProg) / this.aiProg; eta = rem > 90 ? ` · reste ≈ ${Math.round(rem / 60)} min` : ` · reste ≈ ${Math.max(5, Math.round(rem / 5) * 5)} s`; }
-          txt = (this.stemState === 'ready' ? 'Aperçu rapide · ' : '') + (a === 'queued' ? 'IA en attente' : a === 'loading' ? 'IA : préparation' : a === 'finishing' ? `IA ${ml} : finition` : `IA ${ml} ${pc} %${eta}`);
+          txt = (this.aiPhase === 'refine' ? '✓ Stems IA prêts · affinage voix · ' : this.stemState === 'ready' ? 'Aperçu rapide · ' : '') + (a === 'queued' ? 'IA en attente' : a === 'loading' ? 'IA : préparation' : a === 'finishing' ? `IA ${ml} : finition` : `IA ${ml} ${pc} %${eta}`);
           bar = a === 'running' ? pc : a === 'finishing' ? 99 : 0; cls = 'run';
         } else if (a === 'error') { txt = 'IA indisponible : stems rapides'; cls = 'err'; }
         else if (this.stemState === 'ready') txt = 'Stems rapides (IA désactivée)';
@@ -4089,17 +4090,17 @@ const AI_MODELS = {
   jsep: { label: 'moteur GPU' }
 };
 // voix + batterie + basse + instruments, chacun par son propre réseau, puis redistribution du résidu
-// Studio : SCNet seul. HQ : réseau voix MDX (Voc_FT) d'abord, puis SCNet sur l'instrumental (morceau − voix) :
-// SCNet y sépare batterie / basse / instruments et récupère les restes de voix. Mesuré sur un vrai morceau (MUSDB18, test) :
-// voix 8,5 dB (SCNet seul 6,9) et nettement moins de voix dans les instruments ; + anti-voix dans les deux modes.
-const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['scnet'], 'ai-hq': ['vocals_hq', 'scnet'] };
+// Studio : SCNet seul (4 stems en une passe). HQ progressif : SCNet d'abord → stems livrés tout de suite,
+// puis le réseau voix MDX (Voc_FT, sur la carte graphique si possible) affine la voix et les stems sont re-répartis.
+// Mesuré sur un vrai extrait : qualité équivalente à l'ancien HQ en 2 étapes, mais stems utilisables 2× plus tôt.
+const AI_MODES = { 'ai-voice': ['vocals'], 'ai-studio': ['scnet'], 'ai-hq': ['scnet', 'vocals_hq'] };
 // nettoyage des stems : [anti-voix dans les instruments, nettoyage du beat (voix + mélodie dans la batterie)]
 // mesuré sur un vrai extrait : normal = voix −4,8 dB dans beat+instruments, mélodie −4,6 dB dans le beat seul ; fort = −6,6 / −6,5 dB
 const AI_GATES = { off: [0, 0], normal: [1, 0.25], fort: [4, 1] };
 function aiGate() { return (AI_GATES[Settings.voxClean] || AI_GATES.normal)[0]; }
 function aiGateD() { return (AI_GATES[Settings.voxClean] || AI_GATES.normal)[1]; }
 const AI_OBSOLETE = ['drums', 'bass', 'other'];   // anciens modèles MDX à 4 réseaux, effacés de l'appareil
-const AI_CACHE_V = 6;
+const AI_CACHE_V = 7;
 function aiMode(q) { return q === 'auto' ? 'ai-hq' : q; }
 // décodage base64 rapide (octets ASCII → binaire)
 const AI_B64 = (() => { const t = new Uint8Array(256); const a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'; for (let i = 0; i < 64; i++) t[a.charCodeAt(i)] = i; return t; })();
@@ -4299,13 +4300,14 @@ const AIStems = {
     let cfg = this.config(four);
     // SCNet tourne sur le processeur (ses LSTM ne sont pas accélérés par WebGPU) ; ≈ 1 Go par worker
     if (four) cfg = Object.assign({}, cfg, { T: Math.max(cfg.T || 128, 128), n: PULSAR_MOBILE ? 1 : Math.max(1, Math.min(cfg.n || 1, Math.floor((navigator.deviceMemory || 4) * 0.5), Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2)))) });
-    await this.ensureWorkers(cfg);
-    deck.aiState = 'running'; deck.aiMode = mode; deck.aiT0 = performance.now(); deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
+    const cpuCfg = cfg;
+    await this.ensureWorkers(cpuCfg);
+    deck.aiState = 'running'; deck.aiMode = mode; deck.aiPhase = ''; deck.aiT0 = performance.now(); deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
     const plans = names.map(nm => {
       const M = AI_MODELS[nm];
       if (M.kind === 'scnet') {
-        // segments de 4 s, recouvrement 25 % avec fondu linéaire
-        const chunk = M.chunk, ov = Math.round(chunk * 0.25), stride = chunk - ov, starts = [];
+        // segments de 4 s, recouvrement 12 % avec fondu linéaire (mesuré : pas de perte par rapport à 25 %)
+        const chunk = M.chunk, ov = Math.round(chunk * 0.12), stride = chunk - ov, starts = [];
         for (let o = 0; o < n; o += stride) { starts.push(o); if (o + chunk >= n) break; }
         return { nm, kind: 'scnet', chunk, Lp: M.Lp, T: M.T, trim: 0, gen: chunk, ov, stride, starts, lastStart: starts[starts.length - 1], norm: M.norm };
       }
@@ -4314,11 +4316,12 @@ const AIStems = {
       for (let o = 0; o < n; o += stride) starts.push(o);
       return { nm, nf, F: M.F, T, chunk, trim, gen, ov, stride, starts };
     });
-    const distN = four ? Math.ceil(n / 262144) : 0;
-    const wOf = p => p.nm === 'vocals_hq' ? 2.5 : p.kind === 'scnet' ? 2.4 : 1; // coût relatif d'un segment
-    const total = plans.reduce((s, p) => s + p.starts.length * wOf(p), 0) + distN * 0.6; let done = 0;
-    const voc = names[0];
+    const nDist = four ? Math.ceil(n / 262144) * (names.length > 1 ? 2 : 1) : 0;
+    // coût relatif d'un segment ; la voix HQ compte peu quand elle tourne sur la carte graphique
+    const wOf = p => p.nm === 'vocals_hq' ? (this.gpu ? 0.5 : 2.5) : p.kind === 'scnet' ? 2.4 : 1;
+    const total = plans.reduce((s, p) => s + p.starts.length * wOf(p), 0) + nDist * 0.6; let done = 0;
     const out = {};
+    const tick = w => { done += w; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads(); };
     // limitMs : au-delà (dès le 2e segment, le 1er compilant les shaders), le GPU est jugé plus lent que le processeur
     const runPool = (jobs, make, onDone, limitMs) => new Promise((res, rej) => {
       let next = 0, active = 0, failed = false;
@@ -4336,68 +4339,19 @@ const AIStems = {
       };
       this.workers.forEach(launch);
     });
-    for (const p of plans) {
-      if (!alive()) return;
-      if (this.loaded !== p.nm) {
-        const mb = this.models[p.nm] || await this.getModel(p.nm);
-        await Promise.all(this.workers.map(w => withTimeout(w.call({ type: 'model', name: p.nm, buf: mb.slice(0), ep: p.kind === 'scnet' ? 'wasm' : this.ep }), 120000, 'chargement du modèle')));
-        this.loaded = p.nm;
-        if (PULSAR_MOBILE) delete this.models[p.nm]; // relu depuis le stockage de l'appareil la prochaine fois
-      }
-      const wgt = wOf(p);
-      if (p.kind === 'scnet') {
-        // normalisation du morceau entier (comme à l'entraînement), puis 4 sources × 2 canaux par segment
-        let mu = 0, sd = 1;
-        if (p.norm) { let s1 = 0, s2 = 0; for (let i = 0; i < n; i++) { const v = (mL[i] + mR[i]) * 0.5; s1 += v; s2 += v * v; } mu = s1 / n; sd = Math.sqrt(Math.max(1e-10, s2 / n - mu * mu)); }
-        const acc = [0, 1, 2, 3].map(() => [new Int16Array(n), new Int16Array(n)]);   // drums, bass, other, vocals
-        const VQ = out.vocals_hq;   // HQ : SCNet travaille sur « morceau − voix »
-        await runPool(p.starts, o => {
-          const L = new Float32Array(p.chunk), R = new Float32Array(p.chunk), b = Math.min(n, o + p.chunk), k = 1 / sd;
-          if (VQ) { const vl = VQ[0], vr = VQ[1]; for (let j = o; j < b; j++) { L[j - o] = (mL[j] - vl[j] / 32767 - mu) * k; R[j - o] = (mR[j] - vr[j] / 32767 - mu) * k; } }
-          else for (let j = o; j < b; j++) { L[j - o] = (mL[j] - mu) * k; R[j - o] = (mR[j] - mu) * k; }
-          return [{ type: 'scnet', Lp: p.Lp, T: p.T, gain: sd, L, R }, [L.buffer, R.buffer]];
-        }, (o, r) => {
-          for (let s = 0; s < 4; s++) this.accumulate(acc[s][0], acc[s][1], r.S[2 * s], r.S[2 * s + 1], o, p, n);
-          done += wgt; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
-        }, 0);
-        out.drums = acc[0]; out.bass = acc[1]; out.other = acc[2]; out.vocals_sc = acc[3];
-        continue;
-      }
-      const oL = new Int16Array(n), oR = new Int16Array(n);
-      // (essayé : séparer batterie/basse/instruments sur « morceau − voix » → plus de voix résiduelle dans les instruments ;
-      //  les réseaux MDX font mieux sur le morceau complet, la répartition du résidu à 4 stems est conservée)
-      const VV = null;
-      await runPool(p.starts, o => {
-        const s0 = o - p.trim, L = new Float32Array(p.chunk), R = new Float32Array(p.chunk);
-        const a = Math.max(0, s0), b = Math.min(n, s0 + p.chunk);
-        if (b > a) {
-          if (VV) { const vl = VV[0], vr = VV[1]; for (let j = a; j < b; j++) { L[j - s0] = mL[j] - vl[j] / 32767; R[j - s0] = mR[j] - vr[j] / 32767; } }
-          else { L.set(mL.subarray(a, b), a - s0); R.set(mR.subarray(a, b), a - s0); }
-        }
-        return [{ type: 'seg', nfft: p.nf, F: p.F, T: p.T, L, R }, [L.buffer, R.buffer]];
-      }, (o, r) => {
-        this.accumulate(oL, oR, r.L, r.R, o, p, n);
-        done += wgt; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
-      }, p.gen / 44.1 * 0.8 * wgt);
-      out[p.nm] = [oL, oR];
-    }
-    if (!alive()) return;
-    deck.aiState = 'finishing'; deck.renderPads();
-    let V = out.vocals_sc || out.vocals || out.vocals_hq, D, B, Mel;
-    if (out.vocals_sc && out.vocals_hq) {
-      // HQ : voix = réseau voix + restes de voix trouvés par SCNet dans l'instrumental
-      const q2 = x => x >= 32767 ? 32767 : x <= -32768 ? -32768 : x;
-      for (let c = 0; c < 2; c++) { const a = out.vocals_sc[c], b = out.vocals_hq[c]; for (let i = 0; i < n; i++) a[i] = q2(a[i] + b[i]); }
-    }
+    const loadModel = async (p) => {
+      if (this.loaded === p.nm) return;
+      const mb = this.models[p.nm] || await this.getModel(p.nm);
+      await Promise.all(this.workers.map(w => withTimeout(w.call({ type: 'model', name: p.nm, buf: mb.slice(0), ep: p.kind === 'scnet' ? 'wasm' : this.ep }), 120000, 'chargement du modèle')));
+      this.loaded = p.nm;
+      if (PULSAR_MOBILE) delete this.models[p.nm]; // relu depuis le stockage de l'appareil la prochaine fois
+    };
     const q = x => x >= 32767 ? 32767 : x <= -32768 ? -32768 : (x + (x > 0 ? 0.5 : -0.5)) | 0;
-    if (four) {
-      // ---- redistribution du résidu (en parallèle, par blocs alignés) → somme des stems = morceau
-      // répartition du résidu entre les 4 stems (selon leur poids spectral) → somme des stems = morceau exact
-      D = out.drums; B = out.bass; Mel = out.other;
-      const S4 = [V, D, B, Mel], C = 262144, G = 8192, starts = [];   // marge de 2 STFT (répartition puis anti-voix)
+    // répartition du résidu entre les 4 stems + nettoyage (en parallèle, par blocs alignés) → somme des stems = morceau
+    const distPass = async (S4) => {
+      const C = 262144, G = 8192, starts = [];   // marge de 2 STFT (répartition puis nettoyage)
       for (let a = 0; a < n; a += C) starts.push(a);
-      // écriture en place (pas de 2e jeu de stems en mémoire) : un bloc n'est écrit qu'une fois
-      // que ses voisins ont lu leurs marges, sinon ils verraient des valeurs déjà corrigées
+      // écriture en place : un bloc n'est écrit qu'une fois que ses voisins ont lu leurs marges
       const last = starts.length - 1, launched = new Uint8Array(starts.length), pending = new Map();
       const flush = () => {
         for (const [k, S] of pending) {
@@ -4415,12 +4369,76 @@ const AIStems = {
         tr.push(mx[0].buffer, mx[1].buffer);
         launched[a / C] = 1; flush();
         return [{ type: 'dist', mix: mx, S, keep: [G, G + b - a], gate, gateD }, tr];
-      }, (a, r) => {
-        pending.set(a / C, r.S); flush();
-        done += 0.6; deck.aiProg = Math.min(0.99, done / total); if (deck.padMode === 'stems') deck.renderPads();
-      });
-      if (!alive()) return;
+      }, (a, r) => { pending.set(a / C, r.S); flush(); tick(0.6); });
       launched.fill(1); flush();
+    };
+    // remise à la fréquence de la carte son ; « copy » : garde les tableaux de travail intacts (étape intermédiaire)
+    const toDeck = async (stems, copy) => {
+      if (ctxSr !== 44100 || n !== deck.len) return this.resample(stems, deck.len, ctxSr);
+      return copy ? stems.map(([L, R]) => [L.slice(), R.slice()]) : stems;
+    };
+    for (const p of plans) {
+      if (!alive()) return;
+      const wgt = wOf(p);
+      if (p.kind === 'scnet') {
+        await this.ensureWorkers(cpuCfg); await loadModel(p);
+        deck.aiWorkers = this.workers.length * (this.threads || 1);
+        // normalisation du morceau entier (comme à l'entraînement), puis 4 sources × 2 canaux par segment
+        let mu = 0, sd = 1;
+        if (p.norm) { let s1 = 0, s2 = 0; for (let i = 0; i < n; i++) { const v = (mL[i] + mR[i]) * 0.5; s1 += v; s2 += v * v; } mu = s1 / n; sd = Math.sqrt(Math.max(1e-10, s2 / n - mu * mu)); }
+        const acc = [0, 1, 2, 3].map(() => [new Int16Array(n), new Int16Array(n)]);   // drums, bass, other, vocals
+        await runPool(p.starts, o => {
+          const L = new Float32Array(p.chunk), R = new Float32Array(p.chunk), b = Math.min(n, o + p.chunk), k = 1 / sd;
+          for (let j = o; j < b; j++) { L[j - o] = (mL[j] - mu) * k; R[j - o] = (mR[j] - mu) * k; }
+          return [{ type: 'scnet', Lp: p.Lp, T: p.T, gain: sd, L, R }, [L.buffer, R.buffer]];
+        }, (o, r) => {
+          for (let s = 0; s < 4; s++) this.accumulate(acc[s][0], acc[s][1], r.S[2 * s], r.S[2 * s + 1], o, p, n);
+          tick(wgt);
+        }, 0);
+        if (!alive()) return;
+        out.drums = acc[0]; out.bass = acc[1]; out.other = acc[2]; out.vocals_sc = acc[3];
+        if (plans.length > 1) {
+          // HQ progressif : les stems Studio sont livrés tout de suite, l'affinage de la voix suit
+          const S4 = [out.vocals_sc, out.drums, out.bass, out.other];
+          await distPass(S4);
+          if (!alive()) return;
+          const st = await toDeck([S4[0], S4[3], S4[2], S4[1]], true);
+          if (!alive()) return;
+          deck.aiPhase = 'refine';
+          this.apply(deck, st, false, (performance.now() - t0) / 1000, null, true);
+        }
+        continue;
+      }
+      // réseau voix MDX : sur la carte graphique si elle est disponible (HQ), sinon processeur
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const useGpu = this.gpu && mode === 'ai-hq' && attempt === 0;
+        await this.ensureWorkers(useGpu ? this.config(false) : cpuCfg); await loadModel(p);
+        deck.aiWorkers = this.ep === 'webgpu' ? 'GPU' : this.workers.length * (this.threads || 1); deck.renderPads();
+        const oL = new Int16Array(n), oR = new Int16Array(n), d0 = done;
+        try {
+          await runPool(p.starts, o => {
+            const s0 = o - p.trim, L = new Float32Array(p.chunk), R = new Float32Array(p.chunk);
+            const a = Math.max(0, s0), b = Math.min(n, s0 + p.chunk);
+            if (b > a) { L.set(mL.subarray(a, b), a - s0); R.set(mR.subarray(a, b), a - s0); }
+            return [{ type: 'seg', nfft: p.nf, F: p.F, T: p.T, L, R }, [L.buffer, R.buffer]];
+          }, (o, r) => { this.accumulate(oL, oR, r.L, r.R, o, p, n); tick(wgt); }, p.gen / 44.1 * 0.8 * (useGpu ? 2.5 : wgt));
+          out[p.nm] = [oL, oR];
+          break;
+        } catch (e) {
+          if (!useGpu || !alive()) throw e;
+          this.gpuFail(e); done = d0;   // repli sur le processeur, sans refaire SCNet
+        }
+      }
+    }
+    if (!alive()) return;
+    deck.aiState = 'finishing'; deck.renderPads();
+    let V = out.vocals_hq || out.vocals_sc || out.vocals, D, B, Mel;
+    if (four) {
+      // HQ : voix du réseau dédié + batterie / basse / instruments déjà nettoyés à l'étape Studio, re-répartis
+      D = out.drums; B = out.bass; Mel = out.other;
+      const S4 = [V, D, B, Mel];
+      await distPass(S4);
+      if (!alive()) return;
       [V, D, B, Mel] = S4;
     } else {
       // IA voix + séparation DSP de l'instrumental
@@ -4434,9 +4452,8 @@ const AIStems = {
     }
     mix = null;
     if (PULSAR_MOBILE) this.release();
-    let stems = [V, Mel, B, D];
-    // ---- mise à la fréquence de la carte son
-    if (ctxSr !== 44100 || n !== deck.len) stems = await this.resample(stems, deck.len, ctxSr);
+    deck.aiPhase = '';
+    const stems = await toDeck([V, Mel, B, D], false);
     if (!alive()) return;
     const secs = (performance.now() - t0) / 1000;
     // ---- caches
@@ -4478,18 +4495,20 @@ const AIStems = {
     }
     return [c.v, Mel, c.b, c.d];
   },
-  apply(deck, stems, fromCache, secs, key) {
+  apply(deck, stems, fromCache, secs, key, partial) {
     // copie en RAM pour recharger instantanément (mode mémoire Normale / Maximum)
     const budget = this.ramBudget();
-    if (budget > 0 && !this.ram.has(key)) {
+    if (key && budget > 0 && !this.ram.has(key)) {
       this.ram.set(key, stems.map(([L, R]) => [L.slice(), R.slice()]));
       while (this.ram.size > budget) this.ram.delete(this.ram.keys().next().value);
     }
     const tr = []; stems.forEach(s => tr.push(s[0].buffer, s[1].buffer));
     deck.send({ t: 'stems', stems, lite: PULSAR_MOBILE }, tr);
-    deck.stemState = 'ready'; deck.stemLevel = 2; deck.aiState = 'done'; deck.aiProg = 1;
+    deck.stemState = 'ready'; deck.stemLevel = 2;
+    if (!partial) { deck.aiState = 'done'; deck.aiProg = 1; }
     deck.applyStemGains(); deck.renderPads();
-    if (!fromCache) toast(`✓ Stems IA prêts sur le deck ${deck.n}${secs ? ` (${Math.round(secs)} s${this.ep === 'webgpu' ? ', GPU' : ''})` : ''}`, 3000);
+    if (partial) toast(`✓ Stems IA prêts sur le deck ${deck.n} (${Math.round(secs)} s) — affinage de la voix en cours`, 3500);
+    else if (!fromCache) toast(`✓ Stems IA ${deck.aiMode === 'ai-hq' ? 'HQ ' : ''}prêts sur le deck ${deck.n}${secs ? ` (${Math.round(secs)} s${this.ep === 'webgpu' ? ', GPU' : ''})` : ''}`, 3000);
   }
 };
 // séparation DSP ponctuelle (Worker dédié, utilisée pour l'instrumental en mode « IA voix »)
@@ -4520,12 +4539,14 @@ const SETTINGS_DEFAULT = {
   outputMode: 'stereo', pitchRange: 0.08, keylockDefault: false, startTime: 0, stopTime: 0, xfCurve: 'smooth', keyNotation: 'camelot',
   zoom: 110, protectPlaying: false, instantDoubles: true, autoplay: false, bpmMin: 78, quantize: true, showGrid: true, playheadPos: 0.5,
   endWarning: 30, bendAmount: 0.04, timeRemain: true, filterRes: 3, jogScale: 0.012, waveStyle: '3band', stemsAuto: true, latency: 'interactive',
-  stemQuality: 'auto', voxClean: 'normal', aiMem: PULSAR_MOBILE ? 'eco' : 'normal', gpu: !PULSAR_MOBILE, aiKeep: !PULSAR_MOBILE, sv: 4
+  stemQuality: 'auto', voxClean: 'normal', aiMem: PULSAR_MOBILE ? 'eco' : 'normal', gpu: true, aiKeep: !PULSAR_MOBILE, sv: 5
 };
 const Settings = Object.assign({}, SETTINGS_DEFAULT, LS.get('settings', {}));
 // migration : l'ancien réglage par défaut des stems passe en « Auto » (HQ si GPU)
 if ((Settings.sv || 0) < 3) { if (Settings.stemQuality === (PULSAR_MOBILE ? 'ai-voice' : 'ai-studio')) Settings.stemQuality = 'auto'; Settings.sv = 3; delete Settings.aiGpu; }
 if ((Settings.sv || 0) < 4) { if (PULSAR_MOBILE) Settings.gpu = false; Settings.sv = 4; }
+// v5 : la carte graphique sert à affiner la voix (étape HQ) aussi sur téléphone ; un plantage la désactive tout seul
+if ((Settings.sv || 0) < 5) { Settings.gpu = true; Settings.sv = 5; }
 function saveSettings() { LS.set('settings', Settings); }
 function latMs() { return A.ctx ? Math.round(((A.ctx.baseLatency || 0) + (A.ctx.outputLatency || 0)) * 1000) : 0; }
 const UI = {};
